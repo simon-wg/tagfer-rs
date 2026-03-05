@@ -1,0 +1,9 @@
+[package]
+name = "tagfer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.5.60", features = ["derive"] }
+sea-orm = { version = "2.0.0-rc.36", features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "entity-registry", "schema-sync"] }
+tokio = { version = "1", features = ["full"] }
