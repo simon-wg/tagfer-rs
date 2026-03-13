@@ -138,7 +138,7 @@ async fn search_files(db: &DbConn, tags: &[String]) -> Result<Vec<String>, Box<d
             device,
             path: String::new(),
         };
-        let found_file = find_file_on_system(&file_data).await;
+        let found_file = find_file_fs(&file_data).await;
         if let Some(f) = found_file {
             let mut am: tagged_file::ActiveModel = file.into();
             am.last_known_path = ActiveValue::Set(f.clone());
@@ -177,8 +177,27 @@ async fn handle_missing_file(db: &DbConn, file: tagged_file::Model) -> Result<()
         return Ok(());
     }
     let abs_path = fs::canonicalize(trimmed)?;
+    let meta = fs::metadata(&abs_path)?;
+    let new_inode = meta.ino() as i64;
+    let new_device = meta.dev().to_string();
+    if new_inode != file.inode || new_device != file.device {
+        eprintln!(
+            "Selected path does not match tracked file identity.\n  tracked: inode={}, device={}\n  selected: inode={}, device={}",
+            file.inode, file.device, new_inode, new_device
+        );
+        eprint!("Override inode/device with selected file? [y/N] ");
+        io::stderr().flush()?;
+        let mut override_answer = String::new();
+        io::stdin().read_line(&mut override_answer)?;
+        if !override_answer.trim().eq_ignore_ascii_case("y") {
+            eprintln!("Entry left unchanged.");
+            return Ok(());
+        }
+    }
     let mut am: tagged_file::ActiveModel = file.into();
     am.last_known_path = ActiveValue::Set(abs_path.to_string_lossy().into_owned());
+    am.inode = ActiveValue::Set(new_inode);
+    am.device = ActiveValue::Set(new_device);
     tagged_file::Entity::update(am).exec(db).await?;
     eprintln!("Path updated to {abs_path:?}.");
     Ok(())
@@ -204,7 +223,27 @@ async fn list_files(db: &DbConn) -> Result<(), DbErr> {
     Ok(())
 }
 
-async fn find_file_on_system(file: &File) -> Option<String> {
+async fn tag_file(db: &DbConn, file: String, tags: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let abs_path = fs::canonicalize(&file)?;
+    let meta = fs::metadata(&abs_path)?;
+    let inode = meta.ino() as i64;
+    let device = meta.dev().to_string();
+    let existing_file = find_file_db(db, inode, &device).await?;
+    let file = File {
+        inode,
+        device,
+        path: abs_path.to_string_lossy().into_owned(),
+    };
+    let file_id = get_file_id(db, &file, existing_file).await?;
+    for tag in &tags {
+        create_tag_if_not_exist(db, tag).await?;
+        add_tag_to_file(db, file_id, tag).await?;
+    }
+    println!("Tagged {abs_path:?} with {tags:?}");
+    Ok(())
+}
+
+async fn find_file_fs(file: &File) -> Option<String> {
     let mut child = Command::new("fd")
         .arg("-a")
         .arg("-t")
@@ -232,28 +271,17 @@ async fn find_file_on_system(file: &File) -> Option<String> {
     None
 }
 
-async fn tag_file(db: &DbConn, file: String, tags: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let abs_path = fs::canonicalize(&file)?;
-    let meta = fs::metadata(&abs_path)?;
-    let inode = meta.ino() as i64;
-    let device = meta.dev().to_string();
+async fn find_file_db(
+    db: &sea_orm::DatabaseConnection,
+    inode: i64,
+    device: &String,
+) -> Result<Option<tagged_file::Model>, Box<dyn Error + 'static>> {
     let existing_file = tagged_file::Entity::find()
         .filter(tagged_file::Column::Inode.eq(inode))
-        .filter(tagged_file::Column::Device.eq(&device))
+        .filter(tagged_file::Column::Device.eq(device))
         .one(db)
         .await?;
-    let file = File {
-        inode,
-        device,
-        path: abs_path.to_string_lossy().into_owned(),
-    };
-    let file_id = get_file_id(db, &file, existing_file).await?;
-    for tag in &tags {
-        create_tag_if_not_exist(db, tag).await?;
-        add_tag_to_file(db, file_id, tag).await?;
-    }
-    println!("Tagged {abs_path:?} with {tags:?}");
-    Ok(())
+    Ok(existing_file)
 }
 
 async fn add_tag_to_file(db: &DbConn, file_id: i32, tag_name: &str) -> Result<(), DbErr> {
